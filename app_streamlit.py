@@ -1175,6 +1175,38 @@ def _add_trend_month_cumulative(df, month_cumulative, value_col):
     return out
 
 
+def _prepend_trend_slaughter_rows(trend_price, day_dates, df_lw):
+    labels = ["屠宰量（万只）", "均重（kg/只）"]
+    rows = pd.DataFrame("—", index=range(len(labels)), columns=trend_price.columns)
+    rows.iloc[:, 0] = labels
+    required = ["日期", "交鸡量", "毛鸡净重(kg)"]
+    if df_lw is not None and set(required).issubset(df_lw.columns):
+        weights = df_lw[required].copy()
+        weights["日期"] = pd.to_datetime(weights["日期"], errors="coerce").dt.normalize()
+        for col in required[1:]:
+            weights[col] = pd.to_numeric(weights[col], errors="coerce")
+        dates = pd.DatetimeIndex(day_dates).normalize()
+        daily = weights.groupby("日期")[required[1:]].sum(min_count=1).reindex(dates)
+        counts = daily["交鸡量"].where(daily["交鸡量"] > 0)
+        net_weights = daily["毛鸡净重(kg)"].where(daily["毛鸡净重(kg)"] > 0)
+        averages = net_weights.div(counts)
+        for day, count, average in zip(dates, counts, averages):
+            col = f"{day.month}月{day.day}日"
+            if col in rows.columns:
+                if pd.notna(count):
+                    rows.at[0, col] = count / 10000
+                if pd.notna(average):
+                    rows.at[1, col] = average
+        month_count = counts.sum(min_count=1)
+        if pd.notna(month_count):
+            rows.at[0, "月累计"] = month_count / 10000
+        # 有生产记录的日期需要同时具备有效只数和净重，累计均重才有可比口径。
+        recorded = daily.notna().any(axis=1)
+        if recorded.any() and averages.loc[recorded].notna().all():
+            rows.at[1, "月累计"] = net_weights.sum() / month_count
+    return pd.concat([rows, trend_price], ignore_index=True)
+
+
 def _get_valid_liveweight_days(df_lw):
     if df_lw is None or getattr(df_lw, "empty", True):
         return set()
@@ -5451,6 +5483,7 @@ try:
                         trend_rate = _mark_trend_missing_liveweight_days(trend_rate, days_in_range, df_lw)
                         trend_price = _add_trend_month_cumulative(trend_price, export_month_cum, "含税单价")
                         trend_rate = _add_trend_month_cumulative(trend_rate, export_month_cum, "产成率%")
+                        trend_price = _prepend_trend_slaughter_rows(trend_price, days_in_range, df_lw)
 
             if (trend_price is not None and not trend_price.empty) or (trend_rate is not None and not trend_rate.empty):
                 trend_sheet = "本月趋势"
@@ -5469,7 +5502,7 @@ try:
                         ws=ws_t,
                         col_start=3,
                         col_end=len(trend_price.columns),
-                        data_start_row=2,
+                        data_start_row=4,
                         data_end_row=1 + len(trend_price),
                     )
                     _center_trend_dash_cells(
