@@ -1177,7 +1177,8 @@ def _add_trend_month_cumulative(df, month_cumulative, value_col):
 
 def _prepend_trend_slaughter_rows(trend_price, day_dates, df_lw):
     labels = ["屠宰量（万只）", "均重（kg/只）"]
-    rows = pd.DataFrame("—", index=range(len(labels)), columns=trend_price.columns)
+    # 导出行同时包含数值和缺失占位符，避免 pandas 推断为纯字符串列。
+    rows = pd.DataFrame("—", index=range(len(labels)), columns=trend_price.columns, dtype=object)
     rows.iloc[:, 0] = labels
     required = ["日期", "交鸡量", "毛鸡净重(kg)"]
     if df_lw is not None and set(required).issubset(df_lw.columns):
