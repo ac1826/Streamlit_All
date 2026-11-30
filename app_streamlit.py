@@ -1175,10 +1175,12 @@ def _add_trend_month_cumulative(df, month_cumulative, value_col):
     return out
 
 
-def _prepend_trend_slaughter_rows(trend_price, day_dates, df_lw):
+def _build_trend_slaughter(day_dates, df_lw):
+    dates = pd.DatetimeIndex(day_dates).normalize()
+    columns = ["屠宰情况", "月累计", *(f"{d.month}月{d.day}日" for d in dates)]
     labels = ["屠宰量（万只）", "均重（kg/只）"]
     # 导出行同时包含数值和缺失占位符，避免 pandas 推断为纯字符串列。
-    rows = pd.DataFrame("—", index=range(len(labels)), columns=trend_price.columns, dtype=object)
+    rows = pd.DataFrame("—", index=range(len(labels)), columns=columns, dtype=object)
     rows.iloc[:, 0] = labels
     required = ["日期", "交鸡量", "毛鸡净重(kg)"]
     if df_lw is not None and set(required).issubset(df_lw.columns):
@@ -1186,18 +1188,16 @@ def _prepend_trend_slaughter_rows(trend_price, day_dates, df_lw):
         weights["日期"] = pd.to_datetime(weights["日期"], errors="coerce").dt.normalize()
         for col in required[1:]:
             weights[col] = pd.to_numeric(weights[col], errors="coerce")
-        dates = pd.DatetimeIndex(day_dates).normalize()
         daily = weights.groupby("日期")[required[1:]].sum(min_count=1).reindex(dates)
         counts = daily["交鸡量"].where(daily["交鸡量"] > 0)
         net_weights = daily["毛鸡净重(kg)"].where(daily["毛鸡净重(kg)"] > 0)
         averages = net_weights.div(counts)
         for day, count, average in zip(dates, counts, averages):
             col = f"{day.month}月{day.day}日"
-            if col in rows.columns:
-                if pd.notna(count):
-                    rows.at[0, col] = count / 10000
-                if pd.notna(average):
-                    rows.at[1, col] = average
+            if pd.notna(count):
+                rows.at[0, col] = count / 10000
+            if pd.notna(average):
+                rows.at[1, col] = average
         month_count = counts.sum(min_count=1)
         if pd.notna(month_count):
             rows.at[0, "月累计"] = month_count / 10000
@@ -1205,7 +1205,29 @@ def _prepend_trend_slaughter_rows(trend_price, day_dates, df_lw):
         recorded = daily.notna().any(axis=1)
         if recorded.any() and averages.loc[recorded].notna().all():
             rows.at[1, "月累计"] = net_weights.sum() / month_count
-    return pd.concat([rows, trend_price], ignore_index=True)
+    return rows
+
+
+def _write_month_trend_sheet(writer, trend_slaughter, trend_price, trend_rate):
+    sheet_name = "本月趋势"
+    start_row = 0
+    sections = (
+        (trend_slaughter, "0.00", False),
+        (trend_price, "0.00", True),
+        (trend_rate, '0.00"%"', True),
+    )
+    for frame, number_format, highlight in sections:
+        if frame.empty:
+            continue
+        frame.to_excel(writer, sheet_name=sheet_name, index=False, startrow=start_row)
+        ws = writer.sheets[sheet_name]
+        first_data_row = start_row + 2
+        last_data_row = start_row + 1 + len(frame)
+        _apply_excel_format_by_col_idx(ws, 2, len(frame.columns), first_data_row, last_data_row, number_format)
+        if highlight:
+            _apply_row_min_max_highlight(ws, 3, len(frame.columns), first_data_row, last_data_row)
+        _center_trend_dash_cells(ws, 3 if highlight else 2, len(frame.columns), first_data_row, last_data_row)
+        start_row += len(frame) + 2
 
 
 def _get_valid_liveweight_days(df_lw):
@@ -5417,6 +5439,7 @@ try:
                 )
                 start_row += len(df_sec) + 3  # 标题行 + 数据 + 间隔行
 
+            trend_slaughter = pd.DataFrame()
             trend_price = pd.DataFrame()
             trend_rate = pd.DataFrame()
             try:
@@ -5438,6 +5461,7 @@ try:
                     for d in pd.date_range(month_start, sel_dt, freq="D")
                 ]
                 if days_in_range:
+                    trend_slaughter = _build_trend_slaughter(days_in_range, df_lw)
                     frames = []
                     for _d in days_in_range:
                         day_df = build_overview_table_for_day(
@@ -5484,63 +5508,8 @@ try:
                         trend_rate = _mark_trend_missing_liveweight_days(trend_rate, days_in_range, df_lw)
                         trend_price = _add_trend_month_cumulative(trend_price, export_month_cum, "含税单价")
                         trend_rate = _add_trend_month_cumulative(trend_rate, export_month_cum, "产成率%")
-                        trend_price = _prepend_trend_slaughter_rows(trend_price, days_in_range, df_lw)
 
-            if (trend_price is not None and not trend_price.empty) or (trend_rate is not None and not trend_rate.empty):
-                trend_sheet = "本月趋势"
-                if trend_price is not None and not trend_price.empty:
-                    trend_price.to_excel(writer, sheet_name=trend_sheet, index=False, startrow=0)
-                    ws_t = writer.sheets.get(trend_sheet)
-                    _apply_excel_format_by_col_idx(
-                        ws=ws_t,
-                        col_start=2,
-                        col_end=len(trend_price.columns),
-                        data_start_row=2,
-                        data_end_row=1 + len(trend_price),
-                        fmt="0.00",
-                    )
-                    _apply_row_min_max_highlight(
-                        ws=ws_t,
-                        col_start=3,
-                        col_end=len(trend_price.columns),
-                        data_start_row=4,
-                        data_end_row=1 + len(trend_price),
-                    )
-                    _center_trend_dash_cells(
-                        ws=ws_t,
-                        col_start=3,
-                        col_end=len(trend_price.columns),
-                        data_start_row=2,
-                        data_end_row=1 + len(trend_price),
-                    )
-                    start_row_trend = len(trend_price) + 2
-                else:
-                    start_row_trend = 0
-                if trend_rate is not None and not trend_rate.empty:
-                    trend_rate.to_excel(writer, sheet_name=trend_sheet, index=False, startrow=start_row_trend)
-                    ws_t = writer.sheets.get(trend_sheet)
-                    _apply_excel_format_by_col_idx(
-                        ws=ws_t,
-                        col_start=2,
-                        col_end=len(trend_rate.columns),
-                        data_start_row=start_row_trend + 2,
-                        data_end_row=start_row_trend + 1 + len(trend_rate),
-                        fmt='0.00"%"',
-                    )
-                    _apply_row_min_max_highlight(
-                        ws=ws_t,
-                        col_start=3,
-                        col_end=len(trend_rate.columns),
-                        data_start_row=start_row_trend + 2,
-                        data_end_row=start_row_trend + 1 + len(trend_rate),
-                    )
-                    _center_trend_dash_cells(
-                        ws=ws_t,
-                        col_start=3,
-                        col_end=len(trend_rate.columns),
-                        data_start_row=start_row_trend + 2,
-                        data_end_row=start_row_trend + 1 + len(trend_rate),
-                    )
+            _write_month_trend_sheet(writer, trend_slaughter, trend_price, trend_rate)
 
             if export_minors is not None and not export_minors.empty:
                 export_minors.to_excel(writer, sheet_name="SKU子类明细", index=False)
