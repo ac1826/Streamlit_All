@@ -6,6 +6,9 @@ import io
 import re
 import unicodedata as ud
 from pathlib import Path
+from openpyxl.chart import LineChart, Reference
+from openpyxl.chart.data_source import AxDataSource, StrData, StrRef, StrVal
+from openpyxl.chart.plotarea import DataTable
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -1212,22 +1215,110 @@ def _write_month_trend_sheet(writer, trend_slaughter, trend_price, trend_rate):
     sheet_name = "本月趋势"
     start_row = 0
     sections = (
-        (trend_slaughter, "0.00", False),
-        (trend_price, "0.00", True),
-        (trend_rate, '0.00"%"', True),
+        (trend_price, "0.00"),
+        (trend_rate, '0.00"%"'),
     )
-    for frame, number_format, highlight in sections:
+    for frame, number_format in sections:
         if frame.empty:
             continue
-        frame.to_excel(writer, sheet_name=sheet_name, index=False, startrow=start_row)
+        metrics = trend_slaughter.rename(columns={"屠宰情况": frame.columns[0]})
+        section = pd.concat([metrics, frame], ignore_index=True)
+        section.to_excel(writer, sheet_name=sheet_name, index=False, startrow=start_row)
         ws = writer.sheets[sheet_name]
-        first_data_row = start_row + 2
-        last_data_row = start_row + 1 + len(frame)
+        ws.column_dimensions["A"].width = 21
+        first_metric_row = start_row + 2
+        first_data_row = first_metric_row + len(metrics)
+        last_data_row = start_row + 1 + len(section)
+        _apply_excel_format_by_col_idx(ws, 2, len(frame.columns), first_metric_row, first_data_row - 1, "0.00")
         _apply_excel_format_by_col_idx(ws, 2, len(frame.columns), first_data_row, last_data_row, number_format)
-        if highlight:
-            _apply_row_min_max_highlight(ws, 3, len(frame.columns), first_data_row, last_data_row)
-        _center_trend_dash_cells(ws, 3 if highlight else 2, len(frame.columns), first_data_row, last_data_row)
-        start_row += len(frame) + 2
+        _apply_row_min_max_highlight(ws, 3, len(frame.columns), first_data_row, last_data_row)
+        _center_trend_dash_cells(ws, 2, len(frame.columns), first_metric_row, first_data_row - 1)
+        _center_trend_dash_cells(ws, 3, len(frame.columns), first_data_row, last_data_row)
+        start_row += len(section) + 2
+
+
+def _write_month_trend_chart(writer, trend_slaughter, trend_price):
+    ws = writer.book.create_sheet("本月趋势_折线图")
+    if trend_slaughter.empty or trend_price.empty:
+        ws["A1"] = "本期无可绘制的产值和均重数据"
+        return
+
+    totals = trend_price.loc[trend_price.iloc[:, 0].eq("总计")].reindex(columns=trend_slaughter.columns[2:])
+    points = []
+    for day in trend_slaughter.columns[2:]:
+        count = pd.to_numeric(trend_slaughter.at[0, day], errors="coerce")
+        if not np.isfinite(count) or count <= 0:
+            continue
+        price = pd.to_numeric(totals.iloc[0][day], errors="coerce") if not totals.empty else np.nan
+        weight = pd.to_numeric(trend_slaughter.at[1, day], errors="coerce")
+        points.append((day, float(price) if np.isfinite(price) else None, float(weight) if np.isfinite(weight) else None))
+    if not any(price is not None or weight is not None for _, price, weight in points):
+        ws["A1"] = "本期无可绘制的产值和均重数据"
+        return
+
+    # 图下使用 Excel 原生数据表，隐藏同页的图表源数据行。
+    source_row = 36
+    ws.cell(source_row, 1, "日期")
+    ws.cell(source_row, 2, "产值（元/kg）")
+    ws.cell(source_row, 3, "均重（kg/只）")
+    for row, (day, price, weight) in enumerate(points, start=source_row + 1):
+        ws.cell(row, 1, day)
+        for col, value in enumerate((price, weight), start=2):
+            ws.cell(row, col, value).number_format = "0.00"
+    last_row = source_row + len(points)
+    for row in range(source_row, last_row + 1):
+        ws.row_dimensions[row].hidden = True
+
+    category_ref = Reference(ws, min_col=1, min_row=source_row + 1, max_row=last_row)
+    categories = AxDataSource(strRef=StrRef(
+        f=str(category_ref),
+        strCache=StrData(ptCount=len(points), pt=[StrVal(idx=i, v=day) for i, (day, _, _) in enumerate(points)]),
+    ))
+    price_chart = LineChart()
+    weight_chart = LineChart()
+    for col, chart, color in ((2, price_chart, "C44340"), (3, weight_chart, "4478B9")):
+        chart.add_data(Reference(ws, min_col=col, min_row=source_row, max_row=last_row), titles_from_data=True)
+        chart.series[0].cat = categories
+        chart.series[0].smooth = False
+        chart.series[0].graphicalProperties.line.solidFill = color
+        chart.series[0].graphicalProperties.line.width = 28575
+        chart.y_axis.delete = False
+        chart.y_axis.numFmt = "0.00"
+        chart.y_axis.tickLblPos = "nextTo"
+        values = [point[col - 1] for point in points if point[col - 1] is not None]
+        if len(values) < len(points) or len(points) == 1:
+            chart.series[0].marker.symbol = "circle"
+            chart.series[0].marker.size = 4
+            chart.series[0].marker.graphicalProperties.solidFill = color
+            chart.series[0].marker.graphicalProperties.line.solidFill = color
+        if values:
+            low, high = min(values), max(values)
+            padding = max((high - low) * 0.15, 0.05)
+            chart.y_axis.scaling.min = np.floor((low - padding) * 100) / 100
+            chart.y_axis.scaling.max = np.ceil((high + padding) * 100) / 100
+    price_chart.x_axis.axPos = "b"
+    price_chart.x_axis.delete = False
+    price_chart.y_axis.axPos = "l"
+    price_chart.y_axis.crosses = "min"
+    weight_chart.x_axis.axId = 20
+    weight_chart.x_axis.crossAx = 200
+    weight_chart.x_axis.axPos = "b"
+    weight_chart.x_axis.delete = True
+    weight_chart.y_axis.axId = 200
+    weight_chart.y_axis.crossAx = 20
+    weight_chart.y_axis.axPos = "r"
+    weight_chart.y_axis.crosses = "max"
+    weight_chart.y_axis.majorGridlines = None
+    price_chart += weight_chart
+    price_chart.legend = None
+    price_chart.visible_cells_only = False
+    price_chart.display_blanks = "gap"
+    price_chart.width = max(29, 1.4 * len(points) + 8)
+    price_chart.height = 15
+    price_chart.plot_area.dTable = DataTable(
+        showHorzBorder=True, showVertBorder=True, showOutline=True, showKeys=True,
+    )
+    ws.add_chart(price_chart, "A1")
 
 
 def _get_valid_liveweight_days(df_lw):
@@ -5510,6 +5601,7 @@ try:
                         trend_rate = _add_trend_month_cumulative(trend_rate, export_month_cum, "产成率%")
 
             _write_month_trend_sheet(writer, trend_slaughter, trend_price, trend_rate)
+            _write_month_trend_chart(writer, trend_slaughter, trend_price)
 
             if export_minors is not None and not export_minors.empty:
                 export_minors.to_excel(writer, sheet_name="SKU子类明细", index=False)
