@@ -1792,7 +1792,7 @@ def build_daily_code_price_raw(xls):
 def build_daily_total_qty(xls):
     """
     用于总计销量口径：销售净重按日汇总 + 转调数量按日汇总后取绝对值。
-    返回列：日期, 总销量(kg)
+    蚌埠另保留带符号的转调理净量，供累计销量按统计期间抵消。
     """
     import pandas as pd, numpy as np
     sheets = _get_sheet_names(xls)
@@ -1822,14 +1822,32 @@ def build_daily_total_qty(xls):
                 "转调数量": pd.to_numeric(df[qty], errors="coerce")
             }).dropna(subset=["日期"])
             if not tmp.empty:
-                trans_frames.append(tmp.groupby(["日期"], as_index=False)["转调数量"].sum())
+                daily_trans = tmp.groupby(["日期"], as_index=False)["转调数量"].sum()
+                if apply_bb_special and sh in ("销量-转调理品原料", "销量-生肉转调理品原料"):
+                    daily_trans["转调理净量(kg)"] = daily_trans["转调数量"]
+                trans_frames.append(daily_trans)
     sale = pd.concat(sale_frames, ignore_index=True) if sale_frames else pd.DataFrame(columns=["日期","销售净重"])
     trans = pd.concat(trans_frames, ignore_index=True) if trans_frames else pd.DataFrame(columns=["日期","转调数量"])
     out = sale.merge(trans, on="日期", how="outer")
     out["销售净重"] = pd.to_numeric(out["销售净重"], errors="coerce")
     out["转调数量"] = pd.to_numeric(out["转调数量"], errors="coerce")
     out["总销量(kg)"] = out["销售净重"].fillna(0) + out["转调数量"].abs().fillna(0)
-    return out[["日期","总销量(kg)"]]
+    columns = ["日期", "总销量(kg)"]
+    if "转调理净量(kg)" in out.columns:
+        columns.append("转调理净量(kg)")
+    return out[columns]
+
+
+def _total_sales_for_period(daily_totals, start, end):
+    if daily_totals is None or daily_totals.empty:
+        return np.nan
+    period = daily_totals.loc[daily_totals["日期"].between(start, end)]
+    total = pd.to_numeric(period["总销量(kg)"], errors="coerce").sum(min_count=1)
+    if start != end and "转调理净量(kg)" in period.columns:
+        transfer = period["转调理净量(kg)"]
+        # 仅替换蚌埠转调理的累计贡献，单日仍按原口径。
+        total += abs(transfer.sum()) - transfer.abs().sum()
+    return total
 
 
 def fill_price_code_month_avg(pr_raw, qty, code2major, manual_month=None, xls=None):
@@ -4240,11 +4258,7 @@ else:
             dynamic_base = _dynamic_base_projects(seg["\u9879\u76ee"])
             tot_qty, tot_amt, rate, unit = _segment_metrics(seg, dynamic_base, lw_sum)
 
-            if total_qty_df is not None and not total_qty_df.empty:
-                _mask = (total_qty_df["\u65e5\u671f"] >= start) & (total_qty_df["\u65e5\u671f"] <= end)
-                tot_sale = pd.to_numeric(total_qty_df.loc[_mask, "\u603b\u9500\u91cf(kg)"], errors="coerce").sum(min_count=1)
-            else:
-                tot_sale = np.nan
+            tot_sale = _total_sales_for_period(total_qty_df, start, end)
             ext_qty = np.nan
             try:
                 if external_proc_qty_df is not None and not external_proc_qty_df.empty:
@@ -4586,12 +4600,7 @@ else:
             dynamic_base_cum.discard('胸类')
         base_mask = cum_base['项目'].isin(dynamic_base_cum)
         tot_qty = cum_base.loc[base_mask, '产量(kg)'].sum(min_count=1)
-        # 总计-销量：全量销量口径（按日汇总后取绝对值），不依赖部位映射
-        if total_qty_df is not None and not total_qty_df.empty:
-            _mask = (total_qty_df["日期"] >= month_start) & (total_qty_df["日期"] <= sel_dt)
-            tot_sale = pd.to_numeric(total_qty_df.loc[_mask, "总销量(kg)"], errors="coerce").sum(min_count=1)
-        else:
-            tot_sale = np.nan
+        tot_sale = _total_sales_for_period(total_qty_df, month_start, sel_dt)
         tot_amt = cum_base.loc[base_mask, '含税金额'].sum(min_count=1)
         tot_unit = (tot_amt/tot_qty) if (pd.notna(tot_qty) and tot_qty>0) else 0.0
 
