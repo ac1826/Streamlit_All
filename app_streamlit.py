@@ -324,6 +324,43 @@ def _normalize_bb_309_310_rows(tmp, source_df, qty_col="销售净重", amt_col="
     return tmp.loc[(~bb_file_mask) | eligible].copy()
 
 
+def _adjust_bb_20261209_price_rows(df, *, transfer=False):
+    """Correct pricing inputs for the verified BB40 frozen drumstick postings."""
+    date_col = next((c for c in ("记帐日期", "记账日期") if c in df), None)
+    required = {"工厂", "物料", "物料凭证", "MvT", "数量", "本位币金额", "本币中的外部金额"}
+    if date_col is None or not required.issubset(df.columns):
+        return df
+
+    scope = (
+        _normalize_key_text(df["工厂"]).eq("BB40")
+        & _normalize_key_text(df["物料"]).eq("ABL0249491628")
+        & pd.to_datetime(df[date_col], errors="coerce").dt.normalize().eq(pd.Timestamp("2026-12-09"))
+    )
+    if not scope.any():
+        return df
+    document = _normalize_key_text(df["物料凭证"])
+    movement = _normalize_key_text(df["MvT"])
+    quantity = pd.to_numeric(df["数量"], errors="coerce")
+    booked = pd.to_numeric(df["本位币金额"], errors="coerce")
+    external = pd.to_numeric(df["本币中的外部金额"], errors="coerce")
+
+    if transfer:
+        # This confirmed Z11 pair nets to zero in both quantity and booked amount.
+        inbound = scope & movement.eq("Z11") & document.eq("4927478469") & quantity.eq(1120) & booked.eq(15104.29) & external.eq(31000262)
+        reversal = scope & movement.eq("Z11") & document.eq("4927478542") & quantity.eq(-1120) & booked.eq(-15104.29) & external.eq(-11045.87)
+        return df.loc[~(inbound | reversal)].copy() if inbound.sum() == reversal.sum() == 1 else df
+
+    mask = scope & movement.eq("309") & document.eq("4927469061") & quantity.eq(-1120) & booked.eq(-15104.29) & external.eq(-31000262)
+    if "__source_file__" not in df:
+        return df
+    mask &= df["__source_file__"].map(_is_bb_309_name)
+    if mask.sum() != 1:
+        return df
+    out = df.copy()
+    out.loc[mask, "本币中的外部金额"] = booked.loc[mask]
+    return out
+
+
 def _extract_special_sales_rows(df, rev_col=None, wt_col=None):
     """
     兼容新增销量表：
@@ -344,6 +381,7 @@ def _extract_special_sales_rows(df, rev_col=None, wt_col=None):
     if not (date_col and code_col and amt_col and qty_col):
         return pd.DataFrame(columns=cols)
 
+    df = _adjust_bb_20261209_price_rows(df)
     tmp = pd.DataFrame({
         "日期": pd.to_datetime(df[date_col], errors="coerce").dt.normalize(),
         "物料号": _normalize_key_text(df[code_col]),
@@ -536,6 +574,8 @@ def _build_transfer_detail_rows(xls):
             continue
         df = df.copy()
         df.columns = [str(c).strip() for c in df.columns]
+        if _is_bb_context(xls):
+            df = _adjust_bb_20261209_price_rows(df, transfer=True)
         dcol = _pick_col(df.columns, _DATE_CANDS)
         ccol = _pick_code_col(df)
         ext = _pick_col(df.columns, _EXTAMT_CANDS)
@@ -1730,6 +1770,8 @@ def build_daily_code_price_raw(xls):
                 sale_frames.append(tmp)
 
         elif sh in _TRANSFER_SHEETS:
+            if apply_bb_special:
+                df = _adjust_bb_20261209_price_rows(df, transfer=True)
             ext = _pick_col(df.columns, _EXTAMT_CANDS)  # 本币中的外部金额/本位币金额
             qty = _pick_col(df.columns, _QTY_CANDS2)    # 数量(kg)/净重
             if not (ext and qty): 
