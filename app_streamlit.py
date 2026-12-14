@@ -357,7 +357,8 @@ def _adjust_bb_20261209_price_rows(df, *, transfer=False):
     if mask.sum() != 1:
         return df
     out = df.copy()
-    out.loc[mask, "本币中的外部金额"] = booked.loc[mask]
+    # 以已核对的 Z11 冲回凭证 4927478542 外部金额作为本笔取价。
+    out.loc[mask, "本币中的外部金额"] = -11045.87
     return out
 
 
