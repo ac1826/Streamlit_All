@@ -123,13 +123,12 @@ SPECIFIED = [
 ORDER = SPECIFIED + ["下料类","其他内脏","鸡头+鸡脖+骨架","总计"]
 BASE_FOR_TOTAL = [x for x in ORDER if x not in ("胸类","鸡头+鸡脖+骨架","总计")]
 MAIN_PRODUCTS = {"腿类", "胸类", "胸类-胸", "胸类-胸皮", "里肌类", "翅类", "爪类"}
-EXPORT_BONELESS_CHICKEN_CODE = "AEC0700331640"
-# 铁岭出口去骨整鸡部位占比（Sheet1）：仅还原产量，金额留在整鸡类。
-EXPORT_BONELESS_CHICKEN_YIELD = {
-    "胸类-胸": 0.4008,
-    "胸类-胸皮": 0.0809,
-    "腿类": 0.5183,
+# 出口去骨整鸡按物料固定比例还原产量，金额留在整鸡类。
+BONELESS_YIELDS = {
+    "AEC0700331640": {"胸类-胸": 0.4008, "胸类-胸皮": 0.0809, "腿类": 0.5183},
+    "AEC0701331640": {"胸类-胸": 0.8907, "胸类-胸皮": 0.1093},
 }
+BONELESS_PARTS = {part for ratios in BONELESS_YIELDS.values() for part in ratios}
 
 
 def _normalize_project_set(projects):
@@ -2327,13 +2326,15 @@ def build_month_code_detail_with_restoration_value_conservation(
     price = price.dropna(subset=["物料号"]).drop_duplicates("物料号", keep="last")
     detail = detail.merge(price[["物料号", "月均价"]], on="物料号", how="left")
     detail["含税金额"] = detail["月均价"] * detail["产量(kg)"]
-    export_mask = detail["物料号"].eq(EXPORT_BONELESS_CHICKEN_CODE)
+    export_mask = detail["物料号"].isin(BONELESS_YIELDS)
     if export_mask.any():
         export_rows = detail.loc[export_mask]
-        export_qty = export_rows["产量(kg)"].sum()
+        export_qty = export_rows.groupby("物料号")["产量(kg)"].sum()
         source_mask = export_mask & detail[part_col].eq("整鸡类")
         detail.loc[export_mask & ~source_mask, "含税金额"] = 0.0
-        detail.loc[source_mask, "含税金额"] = export_qty * detail.loc[source_mask, "月均价"]
+        detail.loc[source_mask, "含税金额"] = (
+            detail.loc[source_mask, "物料号"].map(export_qty) * detail.loc[source_mask, "月均价"]
+        )
     initial_total_amount = float(_pd.to_numeric(detail["含税金额"], errors="coerce").fillna(0.0).sum())
     target_total_delta = 0.0
 
@@ -2351,7 +2352,7 @@ def build_month_code_detail_with_restoration_value_conservation(
         is_restore_row = work[meta_source_col].fillna("").astype(str).str.strip() != ""
     else:
         is_restore_row = _pd.Series(False, index=work.index)
-    normal_work = work.loc[~is_restore_row & work["物料号"].ne(EXPORT_BONELESS_CHICKEN_CODE)].copy()
+    normal_work = work.loc[~is_restore_row & ~work["物料号"].isin(BONELESS_YIELDS)].copy()
     if not normal_work.empty:
         normal_detail = normal_work.groupby([part_col, "物料号"], as_index=False)[["产量(kg)"]].sum(min_count=1)
         normal_detail = normal_detail.merge(price[["物料号", "月均价"]], on="物料号", how="left")
@@ -2569,7 +2570,7 @@ def build_month_code_detail_with_restoration_value_conservation(
             )
             for _, rule in rules.iterrows():
                 source_code = str(rule.get("物料号") or "").strip()
-                if not source_code or source_code == EXPORT_BONELESS_CHICKEN_CODE:
+                if not source_code or source_code in BONELESS_YIELDS:
                     continue
                 if source_code in meta_adjusted_sources:
                     continue
@@ -2601,7 +2602,7 @@ def build_month_code_detail_with_restoration_value_conservation(
                 )
 
     detail["月均价"] = _np.where(
-        detail["物料号"].eq(EXPORT_BONELESS_CHICKEN_CODE) & detail[part_col].eq("整鸡类"),
+        detail["物料号"].isin(BONELESS_YIELDS) & detail[part_col].eq("整鸡类"),
         detail["月均价"],
         _np.where(detail["产量(kg)"] != 0, detail["含税金额"] / detail["产量(kg)"], _np.nan),
     )
@@ -2646,7 +2647,7 @@ def _project_unit_prices(projects, material_detail, *, daily=False):
     qty = projects["产量(kg)"]
     keys = ["日期", "项目"] if daily else ["项目"]
     source = material_detail.loc[
-        material_detail["物料号"].eq(EXPORT_BONELESS_CHICKEN_CODE)
+        material_detail["物料号"].isin(BONELESS_YIELDS)
         & material_detail["项目"].eq("整鸡类")
     ]
     if source.empty:
@@ -2661,8 +2662,8 @@ def _project_unit_prices(projects, material_detail, *, daily=False):
 
 def _show_export_chicken_before_restoration(summary, material_detail):
     fixed = material_detail.loc[
-        material_detail["物料号"].eq(EXPORT_BONELESS_CHICKEN_CODE)
-        & material_detail["项目"].isin(EXPORT_BONELESS_CHICKEN_YIELD)
+        material_detail["物料号"].isin(BONELESS_YIELDS)
+        & material_detail["项目"].isin(BONELESS_PARTS)
     ]
     if fixed.empty:
         return summary
@@ -2675,13 +2676,13 @@ def _show_export_chicken_before_restoration(summary, material_detail):
     out = summary.copy()
     out["产量(kg)"] += out["项目"].map(qty_delta).fillna(0.0)
 
-    part_mask = out["项目"].isin([*EXPORT_BONELESS_CHICKEN_YIELD, "胸类", "整鸡类"])
+    part_mask = out["项目"].isin(qty_delta)
     qty = out.loc[part_mask, "产量(kg)"]
     out.loc[part_mask, "含税单价"] = out.loc[part_mask, "含税金额"].div(qty.where(qty.ne(0)))
 
     # 汇总行按主产品归类，整鸡明细按物料归类；金额只在主副产品之间转移。
     export_amount = material_detail.loc[
-        material_detail["物料号"].eq(EXPORT_BONELESS_CHICKEN_CODE)
+        material_detail["物料号"].isin(BONELESS_YIELDS)
         & material_detail["项目"].eq("整鸡类"),
         "含税金额",
     ].sum()
@@ -2708,7 +2709,7 @@ def build_overview(xls, code2major, df_lw=None, manual_month_df=None, alloc_long
     m = qty.merge(pr_fill, on=["日期","物料号"], how="left")
 
     # << 部位分摊：若命中分摊规则则按比例拆分，否则回落到一对一映射 >>
-    export_mask = m["物料号"].eq(EXPORT_BONELESS_CHICKEN_CODE)
+    export_mask = m["物料号"].isin(BONELESS_YIELDS)
     normal_production = m.loc[~export_mask]
     m_split = apply_part_allocation(normal_production, alloc_long, code2major)
     if chest_cartilage_rules is not None and not getattr(chest_cartilage_rules, "empty", True):
@@ -3514,8 +3515,8 @@ def _exclude_fixed_yield_from_restore_weights(overview, minors):
     if minors is None or not {"日期", "子类", "部位大类", "产量(kg)"}.issubset(minors.columns):
         return overview
     fixed = minors.loc[
-        minors["子类"].eq(EXPORT_BONELESS_CHICKEN_CODE)
-        & minors["部位大类"].isin(EXPORT_BONELESS_CHICKEN_YIELD),
+        minors["子类"].isin(BONELESS_YIELDS)
+        & minors["部位大类"].isin(BONELESS_PARTS),
         ["日期", "部位大类", "产量(kg)"],
     ].rename(columns={"部位大类": "项目"})
     if fixed.empty:
@@ -3607,7 +3608,7 @@ def _calc_restore_maps_for_day(
         return {}, {}, lw_day, ov_day
 
     minors_day[code_col] = minors_day[code_col].astype(str).str.strip()
-    minors_day = minors_day.loc[minors_day[code_col].ne(EXPORT_BONELESS_CHICKEN_CODE)].copy()
+    minors_day = minors_day.loc[~minors_day[code_col].isin(BONELESS_YIELDS)].copy()
     minors_day["\u90e8\u4f4d\u5927\u7c7b"] = minors_day["\u90e8\u4f4d\u5927\u7c7b"].map(_unify_restore_part)
     grouped = minors_day.groupby(["\u90e8\u4f4d\u5927\u7c7b", code_col], as_index=False)["\u4ea7\u91cf(kg)"].sum()
 
@@ -3746,7 +3747,7 @@ def _compute_restored_main_side_qty_amt_for_period(
     export_qty_by_part = {}
     if minors is not None and {"日期", "子类", "部位大类", "产量(kg)"}.issubset(minors.columns):
         export_rows = minors.loc[
-            minors["子类"].eq(EXPORT_BONELESS_CHICKEN_CODE)
+            minors["子类"].isin(BONELESS_YIELDS)
             & minors["日期"].between(start, end)
         ]
         export_qty_by_part = export_rows.groupby("部位大类")["产量(kg)"].sum().to_dict()
@@ -3957,8 +3958,9 @@ def restore_export_boneless_chicken_yield(production):
         **{"含税金额": production["产量(kg)"] * production["综合单价_filled"], "产量(kg)": 0.0},
     )
     parts = [
-        production.assign(项目=part, **{"产量(kg)": production["产量(kg)"] * ratio, "含税金额": 0.0})
-        for part, ratio in EXPORT_BONELESS_CHICKEN_YIELD.items()
+        rows.assign(项目=part, **{"产量(kg)": rows["产量(kg)"] * ratio, "含税金额": 0.0})
+        for code, rows in production.groupby("物料号", sort=False)
+        for part, ratio in BONELESS_YIELDS[code].items()
     ]
     return pd.concat([frame[columns] for frame in [source, *parts]], ignore_index=True)
 
@@ -5083,7 +5085,7 @@ try:
         has_fixed_yield = (
             minors is not None
             and "子类" in minors.columns
-            and minors["子类"].eq(EXPORT_BONELESS_CHICKEN_CODE).any()
+            and minors["子类"].isin(BONELESS_YIELDS).any()
         )
         if not restore_mapping and not has_fixed_yield:
             st.warning("请上传包含“物料号→目标部位”的映射表后再继续。")
@@ -5151,7 +5153,7 @@ try:
                 return {}, {}, [], lw_day, ov_day
 
             minors_day[code_col] = minors_day[code_col].astype(str).str.strip()
-            minors_day = minors_day.loc[minors_day[code_col].ne(EXPORT_BONELESS_CHICKEN_CODE)]
+            minors_day = minors_day.loc[~minors_day[code_col].isin(BONELESS_YIELDS)]
             grouped = minors_day.groupby(["部位大类", code_col], as_index=False)["产量(kg)"].sum()
             code_qty = {}
             code_part = {}
@@ -5349,19 +5351,21 @@ try:
             if has_fixed_yield:
                 fixed_day = minors.loc[
                     minors["日期"].eq(ref_day)
-                    & minors["子类"].eq(EXPORT_BONELESS_CHICKEN_CODE)
-                    & minors["部位大类"].isin(EXPORT_BONELESS_CHICKEN_YIELD)
+                    & minors["子类"].isin(BONELESS_YIELDS)
+                    & minors["部位大类"].isin(BONELESS_PARTS)
                 ]
-                fixed_qty = fixed_day["产量(kg)"].sum()
-                if fixed_qty != 0:
-                    for part, part_qty in fixed_day.groupby("部位大类")["产量(kg)"].sum().items():
+                for code, rows in fixed_day.groupby("子类"):
+                    fixed_qty = rows["产量(kg)"].sum()
+                    if fixed_qty == 0:
+                        continue
+                    for part, part_qty in rows.groupby("部位大类")["产量(kg)"].sum().items():
                         detail_ref.append({
                             "日期": ref_day,
-                            "物料号": EXPORT_BONELESS_CHICKEN_CODE,
+                            "物料号": code,
                             "源产量(kg)": fixed_qty,
                             "目标部位": part,
                             "目标产成率(%)": np.nan,
-                            "分配比例(%)": EXPORT_BONELESS_CHICKEN_YIELD[part] * 100,
+                            "分配比例(%)": BONELESS_YIELDS[code][part] * 100,
                             "增量(kg)": part_qty,
                             "还原方式": "固定比例（已计入原产量）",
                         })
