@@ -3951,6 +3951,26 @@ def _build_main_side_rows(
     return rows
 
 
+def _sku_display_rows(minors):
+    """仅在 SKU 展示副本中将整鸡金额转到部位行，避免重复汇总。"""
+    out = minors.copy()
+    fixed = out["子类"].isin(BONELESS_YIELDS)
+    if not fixed.any():
+        return out
+    rows = out.loc[fixed]
+    source = rows["部位大类"].eq("整鸡类")
+    parts = rows["部位大类"].isin(BONELESS_PARTS)
+    keys = [rows["日期"], rows["子类"]]
+    qty = rows["产量(kg)"].where(parts).groupby(keys).transform("sum")
+    amount = rows["含税金额"].where(source).groupby(keys).transform("sum", min_count=1)
+    valid = qty.ne(0) & amount.notna()
+    idx = rows.index[parts & valid]
+    price = amount.loc[idx] / qty.loc[idx]
+    out.loc[idx, "含税单价"] = price
+    out.loc[idx, "含税金额"] = rows.loc[idx, "产量(kg)"] * price
+    return out.drop(index=rows.index[source & valid & rows["产量(kg)"].eq(0)])
+
+
 def restore_export_boneless_chicken_yield(production):
     columns = ["日期", "项目", "物料号", "产量(kg)", "含税金额"]
     source = production.assign(
@@ -4780,7 +4800,7 @@ else:
 
 if minors is not None and not minors.empty:
     st.subheader("子类")
-    minors_export = minors.copy()
+    minors_export = _sku_display_rows(minors)
     if code2desc:
         minors_export["物料描述"] = minors_export["子类"].map(code2desc)
     export_minors = minors_export.copy()
@@ -4795,7 +4815,7 @@ if minors is not None and not minors.empty:
     sel2  = st.selectbox("选择日期（下钻）", days2, index=len(days2)-1 if days2 else 0, format_func=lambda d: pd.to_datetime(d).strftime("%Y-%m-%d"))
     for mj in ORDER:
         if mj in ("总计",): continue
-        sub = minors[(minors["日期"]==sel2) & (minors["部位大类"]==mj)]
+        sub = minors_export[(minors_export["日期"]==sel2) & (minors_export["部位大类"]==mj)]
         if sub.empty: continue
         with st.expander(f"{mj} 子类明细", expanded=False):
             sub_disp = sub.copy()
