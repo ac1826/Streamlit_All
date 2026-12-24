@@ -125,19 +125,10 @@ BASE_FOR_TOTAL = [x for x in ORDER if x not in ("胸类","鸡头+鸡脖+骨架",
 MAIN_PRODUCTS = {"腿类", "胸类", "胸类-胸", "胸类-胸皮", "里肌类", "翅类", "爪类"}
 # 出口去骨整鸡按物料固定比例还原产量，金额留在整鸡类。
 BONELESS_YIELDS = {
-    "AEC0700331640": {
-        pd.Timestamp.min: {"胸类-胸": 0.4008, "胸类-胸皮": 0.0809, "腿类": 0.5183},
-        pd.Timestamp("2026-12-22"): {"胸类-胸": 0.8907, "胸类-胸皮": 0.1093},
-    },
+    "AEC0700331640": {"胸类-胸": 0.4008, "胸类-胸皮": 0.0809, "腿类": 0.5183},
+    "AEC0701331640": {"胸类-胸": 0.8907, "胸类-胸皮": 0.1093},
 }
-BONELESS_PARTS = {
-    part for schedule in BONELESS_YIELDS.values() for ratios in schedule.values() for part in ratios
-}
-
-
-def _boneless_ratios(code, day):
-    schedule = BONELESS_YIELDS[code]
-    return schedule[max(start for start in schedule if start <= pd.Timestamp(day))]
+BONELESS_PARTS = {part for ratios in BONELESS_YIELDS.values() for part in ratios}
 
 
 def _normalize_project_set(projects):
@@ -2814,12 +2805,6 @@ def build_overview(xls, code2major, df_lw=None, manual_month_df=None, alloc_long
     _num = pd.to_numeric(minors["含税金额"], errors="coerce")
     _den = pd.to_numeric(minors["产量(kg)"], errors="coerce")
     minors["含税单价"] = np.divide(_num, _den, out=np.full(len(minors), np.nan), where=_den!=0)
-    if export_mask.any():
-        # 整鸡行仅保留金额，单价沿用拆分前实际计价单价。
-        source = minors["子类"].isin(BONELESS_YIELDS) & minors["部位大类"].eq("整鸡类")
-        prices = export_production.groupby(["日期", "物料号"])["综合单价_filled"].first()
-        keys = pd.MultiIndex.from_frame(minors.loc[source, ["日期", "子类"]])
-        minors.loc[source, "含税单价"] = prices.reindex(keys).to_numpy()
     return over, minors
 
 # ===== 读取净重台账（与 v5 相同） =====
@@ -3974,8 +3959,8 @@ def restore_export_boneless_chicken_yield(production):
     )
     parts = [
         rows.assign(项目=part, **{"产量(kg)": rows["产量(kg)"] * ratio, "含税金额": 0.0})
-        for (code, day), rows in production.groupby(["物料号", "日期"], sort=False)
-        for part, ratio in _boneless_ratios(code, day).items()
+        for code, rows in production.groupby("物料号", sort=False)
+        for part, ratio in BONELESS_YIELDS[code].items()
     ]
     return pd.concat([frame[columns] for frame in [source, *parts]], ignore_index=True)
 
@@ -5380,7 +5365,7 @@ try:
                             "源产量(kg)": fixed_qty,
                             "目标部位": part,
                             "目标产成率(%)": np.nan,
-                            "分配比例(%)": _boneless_ratios(code, ref_day)[part] * 100,
+                            "分配比例(%)": BONELESS_YIELDS[code][part] * 100,
                             "增量(kg)": part_qty,
                             "还原方式": "固定比例（已计入原产量）",
                         })
